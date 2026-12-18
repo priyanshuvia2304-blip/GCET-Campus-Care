@@ -1,3 +1,5 @@
+const DEFAULT_ADMIN_PIN = 'CSEAIGCET';
+
 const DEFAULT_COMPLAINTS = [
   {
     id: 'GCET-2026-1041',
@@ -109,6 +111,28 @@ function jsonResponse(data, status = 200) {
   });
 }
 
+async function sha256Bytes(value) {
+  const bytes = new TextEncoder().encode(String(value || ''));
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+}
+
+async function sha256Hex(value) {
+  const digest = await sha256Bytes(value);
+  return Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function timingSafeStringEqual(a, b) {
+  if (!a || !b) return false;
+  const [hashA, hashB] = await Promise.all([sha256Bytes(a), sha256Bytes(b)]);
+  return crypto.subtle.timingSafeEqual(hashA, hashB);
+}
+
+async function isAdminAuthorized(request, env) {
+  const providedPin = (request.headers.get('X-Admin-Pin') || '').trim();
+  const expectedPin = (env.ADMIN_PIN || DEFAULT_ADMIN_PIN).trim();
+  return timingSafeStringEqual(providedPin, expectedPin);
+}
+
 function rowToComplaint(row) {
   let history = [];
   try {
@@ -146,8 +170,8 @@ async function seedComplaints(db, items) {
           `INSERT INTO complaints (
             id, student_name, roll_no, department, category, priority,
             location, subject, description, image, status, remarks,
-            created_at, history, sort_order
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            created_at, history, owner_token_hash, sort_order
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           String(item.id),
@@ -164,6 +188,7 @@ async function seedComplaints(db, items) {
           String(item.remarks || ''),
           String(item.createdAt || ''),
           JSON.stringify(Array.isArray(item.history) ? item.history : []),
+          '',
           sortOrder
         )
     );
@@ -193,6 +218,7 @@ async function ensureInitialized(db) {
       remarks TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
       history TEXT NOT NULL DEFAULT '[]',
+      owner_token_hash TEXT NOT NULL DEFAULT '',
       sort_order INTEGER NOT NULL DEFAULT 0
     )`),
     db.prepare(`CREATE TABLE IF NOT EXISTS meta (
@@ -200,6 +226,15 @@ async function ensureInitialized(db) {
       value TEXT NOT NULL
     )`)
   ]);
+
+  // Upgrade existing live D1 tables created prior to owner_token_hash
+  const cols = await db.prepare('PRAGMA table_info(complaints)').all();
+  const hasOwnerCol = (cols.results || []).some((col) => col.name === 'owner_token_hash');
+  if (!hasOwnerCol) {
+    await db
+      .prepare("ALTER TABLE complaints ADD COLUMN owner_token_hash TEXT NOT NULL DEFAULT ''")
+      .run();
+  }
 
   const seededRow = await db
     .prepare("SELECT value FROM meta WHERE key = 'seeded' LIMIT 1")
@@ -235,6 +270,17 @@ export default {
         return jsonResponse({ ok: true, storage: 'd1' });
       }
 
+      if (method === 'POST' && pathname === '/api/admin/verify') {
+        const payload = await readJsonBody(request);
+        const pin = payload && typeof payload.pin === 'string' ? payload.pin.trim() : '';
+        const expectedPin = (env.ADMIN_PIN || DEFAULT_ADMIN_PIN).trim();
+        const valid = await timingSafeStringEqual(pin, expectedPin);
+        if (!valid) {
+          return jsonResponse({ ok: false, error: 'Invalid passcode' }, 401);
+        }
+        return jsonResponse({ ok: true });
+      }
+
       if (!env.DB) {
         return jsonResponse({ error: 'D1 database binding (DB) is not configured' }, 500);
       }
@@ -254,6 +300,10 @@ export default {
           return jsonResponse({ error: 'Invalid complaint payload' }, 400);
         }
 
+        const rawOwnerToken =
+          typeof payload.ownerToken === 'string' ? payload.ownerToken.trim() : '';
+        const ownerTokenHash = rawOwnerToken ? await sha256Hex(rawOwnerToken) : '';
+
         const complaint = {
           id: String(payload.id).trim(),
           studentName: String(payload.studentName).trim(),
@@ -265,8 +315,8 @@ export default {
           subject: String(payload.subject).trim(),
           description: String(payload.description || '').trim(),
           image: String(payload.image || ''),
-          status: String(payload.status || 'Pending').trim(),
-          remarks: String(payload.remarks || '').trim(),
+          status: 'Pending',
+          remarks: '',
           createdAt: String(payload.createdAt || ''),
           history: Array.isArray(payload.history) ? payload.history : []
         };
@@ -275,8 +325,8 @@ export default {
           `INSERT INTO complaints (
             id, student_name, roll_no, department, category, priority,
             location, subject, description, image, status, remarks,
-            created_at, history, sort_order
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            created_at, history, owner_token_hash, sort_order
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
           .bind(
             complaint.id,
@@ -293,6 +343,7 @@ export default {
             complaint.remarks,
             complaint.createdAt,
             JSON.stringify(complaint.history),
+            ownerTokenHash,
             Date.now()
           )
           .run();
@@ -301,6 +352,10 @@ export default {
       }
 
       if (method === 'POST' && pathname === '/api/complaints/reset') {
+        if (!(await isAdminAuthorized(request, env))) {
+          return jsonResponse({ error: 'Admin authorization required' }, 401);
+        }
+
         const payload = await readJsonBody(request);
         const items =
           payload && Array.isArray(payload.complaints) && payload.complaints.length > 0
@@ -319,6 +374,10 @@ export default {
         const targetId = decodeURIComponent(itemMatch[1]);
 
         if (method === 'PATCH') {
+          if (!(await isAdminAuthorized(request, env))) {
+            return jsonResponse({ error: 'Admin authorization required' }, 401);
+          }
+
           const existing = await env.DB.prepare(
             'SELECT * FROM complaints WHERE id = ? LIMIT 1'
           )
@@ -354,13 +413,43 @@ export default {
         }
 
         if (method === 'DELETE') {
-          const result = await env.DB.prepare('DELETE FROM complaints WHERE id = ?')
+          const existing = await env.DB.prepare(
+            'SELECT id, status, owner_token_hash FROM complaints WHERE id = ? LIMIT 1'
+          )
+            .bind(targetId)
+            .first();
+
+          if (!existing) {
+            return jsonResponse({ error: 'Complaint not found' }, 404);
+          }
+
+          const isAdmin = await isAdminAuthorized(request, env);
+          if (!isAdmin) {
+            const ownerToken = (request.headers.get('X-Owner-Token') || '').trim();
+            const providedHash = ownerToken ? await sha256Hex(ownerToken) : '';
+            const ownerMatch =
+              Boolean(existing.owner_token_hash) &&
+              Boolean(providedHash) &&
+              (await timingSafeStringEqual(providedHash, existing.owner_token_hash));
+
+            if (!ownerMatch) {
+              return jsonResponse(
+                { error: 'Only the complaint submitter or an admin can remove this complaint' },
+                403
+              );
+            }
+            if (existing.status !== 'Pending') {
+              return jsonResponse(
+                { error: 'Only pending complaints can be withdrawn by the submitter' },
+                403
+              );
+            }
+          }
+
+          await env.DB.prepare('DELETE FROM complaints WHERE id = ?')
             .bind(targetId)
             .run();
 
-          if (!result.meta || result.meta.changes === 0) {
-            return jsonResponse({ error: 'Complaint not found' }, 404);
-          }
           return jsonResponse({ deleted: targetId });
         }
 
