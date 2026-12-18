@@ -200,9 +200,15 @@ function Read-HttpRequest {
     $path = ($rawPath -split '\?')[0]
 
     $contentLength = 0
+    $headers = @{}
     foreach ($line in $lines[1..($lines.Length - 1)]) {
-        if ($line -match '^\s*Content-Length\s*:\s*(\d+)\s*$') {
-            $contentLength = [int]$matches[1]
+        if ($line -match '^\s*([^:]+?)\s*:\s*(.*)\s*$') {
+            $hName = $matches[1].ToLowerInvariant()
+            $hVal = $matches[2].Trim()
+            $headers[$hName] = $hVal
+            if ($hName -eq 'content-length') {
+                $contentLength = [int]$hVal
+            }
         }
     }
 
@@ -229,8 +235,42 @@ function Read-HttpRequest {
     return @{
         Method = $method
         Path = $path
+        Headers = $headers
         Body = $bodyText
     }
+}
+
+$AdminPasscode = if ($env:ADMIN_PIN) { $env:ADMIN_PIN.Trim() } else { 'CSEAIGCET' }
+
+function Get-Sha256Hex {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+        $hash = $sha.ComputeHash($bytes)
+        return ([System.BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+    }
+    finally {
+        $sha.Dispose()
+    }
+}
+
+function Test-AdminAuthorized {
+    param([hashtable]$Headers)
+    $provided = if ($Headers.ContainsKey('x-admin-pin')) { [string]$Headers['x-admin-pin'] } else { '' }
+    return ($provided.Trim() -ceq $AdminPasscode)
+}
+
+function ConvertTo-PublicComplaint {
+    param([System.Collections.IDictionary]$Item)
+    $copy = @{}
+    foreach ($k in $Item.Keys) {
+        if ($k -ne 'ownerTokenHash') {
+            $copy[$k] = $Item[$k]
+        }
+    }
+    return $copy
 }
 
 # Seed store on startup
@@ -262,25 +302,48 @@ try {
             elseif ($method -eq 'GET' -and $path -eq '/api/health') {
                 Send-JsonResponse -Stream $stream -StatusCode 200 -StatusText 'OK' -Payload @{ ok = $true; port = $Port }
             }
+            elseif ($method -eq 'POST' -and $path -eq '/api/admin/verify') {
+                $payload = $JsonSerializer.DeserializeObject($req.Body)
+                $pin = if ($null -ne $payload -and $payload.ContainsKey('pin')) { [string]$payload['pin'] } else { '' }
+                if ($pin.Trim() -ceq $AdminPasscode) {
+                    Send-JsonResponse -Stream $stream -StatusCode 200 -StatusText 'OK' -Payload @{ ok = $true }
+                } else {
+                    Send-JsonResponse -Stream $stream -StatusCode 401 -StatusText 'Unauthorized' -Payload @{ ok = $false; error = 'Invalid passcode' }
+                }
+            }
             elseif ($method -eq 'GET' -and $path -eq '/api/complaints') {
                 $items = Read-ComplaintsStore
-                Send-JsonResponse -Stream $stream -StatusCode 200 -StatusText 'OK' -Payload @{ complaints = @($items) }
+                $publicList = New-Object System.Collections.ArrayList
+                foreach ($it in $items) {
+                    [void]$publicList.Add((ConvertTo-PublicComplaint -Item $it))
+                }
+                Send-JsonResponse -Stream $stream -StatusCode 200 -StatusText 'OK' -Payload @{ complaints = $publicList.ToArray() }
             }
             elseif ($method -eq 'POST' -and $path -eq '/api/complaints') {
                 $payload = $JsonSerializer.DeserializeObject($req.Body)
                 if ($null -eq $payload -or [string]::IsNullOrWhiteSpace($payload['id']) -or [string]::IsNullOrWhiteSpace($payload['subject'])) {
                     Send-JsonResponse -Stream $stream -StatusCode 400 -StatusText 'Bad Request' -Payload @{ error = 'Invalid complaint payload' }
                 } else {
+                    $rawOwnerToken = if ($payload.ContainsKey('ownerToken')) { [string]$payload['ownerToken'] } else { '' }
+                    [void]$payload.Remove('ownerToken')
+                    $payload['status'] = 'Pending'
+                    $payload['remarks'] = ''
+                    $payload['ownerTokenHash'] = if ([string]::IsNullOrWhiteSpace($rawOwnerToken)) { '' } else { Get-Sha256Hex -Text $rawOwnerToken.Trim() }
+
                     $items = New-Object System.Collections.ArrayList
                     foreach ($existing in (Read-ComplaintsStore)) {
                         [void]$items.Add($existing)
                     }
                     $items.Insert(0, $payload)
                     Write-ComplaintsStore -Items $items.ToArray()
-                    Send-JsonResponse -Stream $stream -StatusCode 201 -StatusText 'Created' -Payload @{ complaint = $payload }
+                    Send-JsonResponse -Stream $stream -StatusCode 201 -StatusText 'Created' -Payload @{ complaint = (ConvertTo-PublicComplaint -Item $payload) }
                 }
             }
             elseif ($method -eq 'POST' -and $path -eq '/api/complaints/reset') {
+                if (-not (Test-AdminAuthorized -Headers $req.Headers)) {
+                    Send-JsonResponse -Stream $stream -StatusCode 401 -StatusText 'Unauthorized' -Payload @{ error = 'Admin authorization required' }
+                    continue
+                }
                 $resetItems = Get-DefaultComplaints
                 if (-not [string]::IsNullOrWhiteSpace($req.Body)) {
                     $payload = $JsonSerializer.DeserializeObject($req.Body)
@@ -296,6 +359,10 @@ try {
                 $items = @(Read-ComplaintsStore)
 
                 if ($method -eq 'PATCH') {
+                    if (-not (Test-AdminAuthorized -Headers $req.Headers)) {
+                        Send-JsonResponse -Stream $stream -StatusCode 401 -StatusText 'Unauthorized' -Payload @{ error = 'Admin authorization required' }
+                        continue
+                    }
                     $payload = $JsonSerializer.DeserializeObject($req.Body)
                     $found = $false
                     for ($i = 0; $i -lt $items.Count; $i++) {
@@ -310,24 +377,47 @@ try {
                     }
                     if ($found) {
                         Write-ComplaintsStore -Items $items
-                        Send-JsonResponse -Stream $stream -StatusCode 200 -StatusText 'OK' -Payload @{ complaint = $updated }
+                        Send-JsonResponse -Stream $stream -StatusCode 200 -StatusText 'OK' -Payload @{ complaint = (ConvertTo-PublicComplaint -Item $updated) }
                     } else {
                         Send-JsonResponse -Stream $stream -StatusCode 404 -StatusText 'Not Found' -Payload @{ error = 'Complaint not found' }
                     }
                 }
                 elseif ($method -eq 'DELETE') {
+                    $targetItem = $null
+                    foreach ($it in $items) {
+                        if ($it['id'] -eq $targetId) {
+                            $targetItem = $it
+                            break
+                        }
+                    }
+                    if ($null -eq $targetItem) {
+                        Send-JsonResponse -Stream $stream -StatusCode 404 -StatusText 'Not Found' -Payload @{ error = 'Complaint not found' }
+                        continue
+                    }
+
+                    $isAdmin = Test-AdminAuthorized -Headers $req.Headers
+                    if (-not $isAdmin) {
+                        $ownerToken = if ($req.Headers.ContainsKey('x-owner-token')) { [string]$req.Headers['x-owner-token'] } else { '' }
+                        $providedHash = if ([string]::IsNullOrWhiteSpace($ownerToken)) { '' } else { Get-Sha256Hex -Text $ownerToken.Trim() }
+                        $storedHash = if ($targetItem.ContainsKey('ownerTokenHash')) { [string]$targetItem['ownerTokenHash'] } else { '' }
+                        if ([string]::IsNullOrEmpty($storedHash) -or $providedHash -ne $storedHash) {
+                            Send-JsonResponse -Stream $stream -StatusCode 403 -StatusText 'Forbidden' -Payload @{ error = 'Only the complaint submitter or an admin can remove this complaint' }
+                            continue
+                        }
+                        if ($targetItem['status'] -ne 'Pending') {
+                            Send-JsonResponse -Stream $stream -StatusCode 403 -StatusText 'Forbidden' -Payload @{ error = 'Only pending complaints can be withdrawn by the submitter' }
+                            continue
+                        }
+                    }
+
                     $remainingList = New-Object System.Collections.ArrayList
                     foreach ($item in $items) {
                         if ($item['id'] -ne $targetId) {
                             [void]$remainingList.Add($item)
                         }
                     }
-                    if ($remainingList.Count -eq $items.Count) {
-                        Send-JsonResponse -Stream $stream -StatusCode 404 -StatusText 'Not Found' -Payload @{ error = 'Complaint not found' }
-                    } else {
-                        Write-ComplaintsStore -Items $remainingList.ToArray()
-                        Send-JsonResponse -Stream $stream -StatusCode 200 -StatusText 'OK' -Payload @{ deleted = $targetId }
-                    }
+                    Write-ComplaintsStore -Items $remainingList.ToArray()
+                    Send-JsonResponse -Stream $stream -StatusCode 200 -StatusText 'OK' -Payload @{ deleted = $targetId }
                 }
                 else {
                     Send-JsonResponse -Stream $stream -StatusCode 405 -StatusText 'Method Not Allowed' -Payload @{ error = 'Method not allowed' }

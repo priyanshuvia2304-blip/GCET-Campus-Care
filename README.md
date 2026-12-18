@@ -4,7 +4,7 @@ A responsive web portal for **Galgotias College of Engineering & Technology (GCE
 
 ## Features
 - **Student Portal**: Lodge grievances with auto-generated `GCET-2026-XXXX` ticket IDs, client-side photo compression, search/filter/sort tracking, status history timeline, and withdrawal of pending tickets.
-- **Admin Dashboard**: KPI summary cards, category distribution analytics, department/category/status filtering, inline status updates, official resolution remarks, CSV export, and print/PDF report export (demo Admin PIN: `GCET2026`).
+- **Admin Dashboard**: KPI summary cards, category distribution analytics, department/category/status filtering, inline status updates, official resolution remarks, complaint removal, CSV export, and print/PDF report export.
 - **Flexible Persistence**: Automatically connects to `/api/complaints` (Cloudflare D1 in production or local JSON file DB via `server.ps1`), with seamless `localStorage` fallback when opened offline.
 
 ## Project Structure

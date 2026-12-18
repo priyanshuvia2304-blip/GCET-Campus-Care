@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS complaints (
     remarks TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     history TEXT NOT NULL DEFAULT '[]',
+    owner_token_hash TEXT NOT NULL DEFAULT '',
     sort_order INTEGER NOT NULL DEFAULT 0
 );
 
